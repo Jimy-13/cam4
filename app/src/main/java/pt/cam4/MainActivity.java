@@ -1,11 +1,18 @@
 package pt.cam4;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
 import android.net.Uri;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -40,9 +47,11 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private int full = -1;
     private Ptz ptz;
+    private TwoWayAudio intercom;
     private boolean moving;
     private LinearLayout ptzOverlay;
     private Button defaultPtzBtn;
+    private Button micBtn;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -86,9 +95,41 @@ public class MainActivity extends Activity {
         overlayParams.setMargins(0, 0, 36, 36);
         master.addView(ptzOverlay, overlayParams);
 
+        micBtn = buildMicButton();
+        micBtn.setVisibility(View.GONE);
+        FrameLayout.LayoutParams micParams = new FrameLayout.LayoutParams(160, 160, Gravity.BOTTOM | Gravity.END);
+        micParams.setMargins(0, 0, 48, 48);
+        master.addView(micBtn, micParams);
+
         setContentView(master);
         cells[0].requestFocus();
-        if (url(0).isEmpty()) edit();
+        if (prefs.getString("url0", "").isEmpty()) edit();
+    }
+
+    private Button buildMicButton() {
+        Button b = new Button(this);
+        b.setText("🎤");
+        b.setTextSize(32f);
+        b.setTextColor(Color.WHITE);
+        b.setBackgroundColor(Color.argb(210, 40, 40, 40));
+        b.setFocusable(true);
+
+        b.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 101);
+                    return true;
+                }
+                v.setBackgroundColor(Color.rgb(210, 30, 30));
+                if (intercom != null) intercom.startTalking();
+                toast("A falar...");
+            } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
+                v.setBackgroundColor(Color.argb(210, 40, 40, 40));
+                if (intercom != null) intercom.stopTalking();
+            }
+            return true;
+        });
+        return b;
     }
 
     private LinearLayout buildPtzOverlay() {
@@ -101,20 +142,16 @@ public class MainActivity extends Activity {
         GridLayout dpad = new GridLayout(this);
         dpad.setRowCount(3);
         dpad.setColumnCount(3);
-
         dpad.addView(new View(this), gridParams(0, 0));
         dpad.addView(makePtzButton("▲", 0f, 0.5f, 0f), gridParams(0, 1));
         dpad.addView(new View(this), gridParams(0, 2));
-
         dpad.addView(makePtzButton("◀", -0.5f, 0f, 0f), gridParams(1, 0));
         defaultPtzBtn = makePtzButton("■", 0f, 0f, 0f);
         dpad.addView(defaultPtzBtn, gridParams(1, 1));
         dpad.addView(makePtzButton("▶", 0.5f, 0f, 0f), gridParams(1, 2));
-
         dpad.addView(new View(this), gridParams(2, 0));
         dpad.addView(makePtzButton("▼", 0f, -0.5f, 0f), gridParams(2, 1));
         dpad.addView(new View(this), gridParams(2, 2));
-
         container.addView(dpad);
 
         LinearLayout zoomBox = new LinearLayout(this);
@@ -127,16 +164,13 @@ public class MainActivity extends Activity {
         btnMargin.setMargins(0, 10, 0, 0);
         zOut.setLayoutParams(btnMargin);
         zoomBox.addView(zOut);
-
         container.addView(zoomBox, zp);
         return container;
     }
 
     private GridLayout.LayoutParams gridParams(int r, int c) {
         GridLayout.LayoutParams p = new GridLayout.LayoutParams(GridLayout.spec(r), GridLayout.spec(c));
-        p.width = 95;
-        p.height = 80;
-        p.setMargins(4, 4, 4, 4);
+        p.width = 95; p.height = 80; p.setMargins(4, 4, 4, 4);
         return p;
     }
 
@@ -160,16 +194,9 @@ public class MainActivity extends Activity {
         b.setOnKeyListener((v, keyCode, event) -> {
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                    if (x == 0f && y == 0f && z == 0f) {
-                        if (ptz != null) ptz.stop();
-                        moving = false;
-                    } else if (ptz != null) {
-                        moving = true;
-                        ptz.move(x, y, z);
-                    }
-                } else if (event.getAction() == KeyEvent.ACTION_UP) {
-                    halt();
-                }
+                    if (x == 0f && y == 0f && z == 0f) { if (ptz != null) ptz.stop(); moving = false; }
+                    else if (ptz != null) { moving = true; ptz.move(x, y, z); }
+                } else if (event.getAction() == KeyEvent.ACTION_UP) halt();
                 return true;
             }
             return false;
@@ -177,82 +204,100 @@ public class MainActivity extends Activity {
 
         b.setOnTouchListener((v, event) -> {
             if (event.getAction() == MotionEvent.ACTION_DOWN) {
-                if (x == 0f && y == 0f && z == 0f) {
-                    if (ptz != null) ptz.stop();
-                    moving = false;
-                } else if (ptz != null) {
-                    moving = true;
-                    ptz.move(x, y, z);
-                }
-            } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
-                halt();
-            }
+                if (x == 0f && y == 0f && z == 0f) { if (ptz != null) ptz.stop(); moving = false; }
+                else if (ptz != null) { moving = true; ptz.move(x, y, z); }
+            } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) halt();
             return true;
         });
-
         return b;
     }
 
-    private String url(int i) { return prefs.getString("url" + i, ""); }
-
-    @Override protected void onStart() { super.onStart(); startAll(); }
-    @Override protected void onStop() { super.onStop(); stopAll(); }
-
-    private int ptzIndex() {
-        try { return Integer.parseInt(prefs.getString("ptzCam", "")) - 1; }
-        catch (NumberFormatException e) { return -1; }
+    private boolean isHomeNetwork() {
+        String homeSsid = prefs.getString("homeSsid", "").trim();
+        if (homeSsid.isEmpty()) return true;
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        NetworkInfo net = cm != null ? cm.getActiveNetworkInfo() : null;
+        if (net == null || net.getType() != ConnectivityManager.TYPE_WIFI) return false;
+        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        WifiInfo info = wm != null ? wm.getConnectionInfo() : null;
+        String ssid = info != null ? info.getSSID().replace("\"", "") : "";
+        return ssid.equalsIgnoreCase(homeSsid);
     }
 
-    private void halt() {
-        if (moving && ptz != null) ptz.stop();
-        moving = false;
-    }
-
-    private void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show(); }
-
-    private void startAll() {
-        stopAll();
-        String host = prefs.getString("ptzHost", "");
-        ptz = host.isEmpty() ? null : new Ptz(host, prefs.getString("ptzUser", ""),
-            prefs.getString("ptzPass", ""), m -> runOnUiThread(() -> toast("PTZ: " + m)));
-        for (int i = 0; i < 4; i++) {
-            String u = url(i);
-            labels[i].setText("Camara " + (i + 1) + (u.isEmpty() ? " (sem endereco)" : ""));
-            if (!u.isEmpty()) start(i, u);
-        }
-    }
-
-    private void start(int i, String u) {
-        MediaPlayer p = new MediaPlayer(vlc);
-        players[i] = p;
-        p.attachViews(views[i], null, false, true);
-        p.setVolume(full == i ? 100 : 0);
-        p.setEventListener(ev -> {
-            if (players[i] != p) return;
-            if (ev.type == MediaPlayer.Event.Playing) {
-                labels[i].setText("Camara " + (i + 1));
-                p.setVolume(full == i ? 100 : 0);
-            }
-            if (ev.type == MediaPlayer.Event.EncounteredError || ev.type == MediaPlayer.Event.EndReached) {
-                labels[i].setText("Camara " + (i + 1) + ": sem ligacao, a tentar de novo");
-                retry(i, p);
-            }
-        });
-        Media media = new Media(vlc, Uri.parse(u));
-        media.addOption(":rtsp-tcp");
-        media.addOption(":network-caching=600");
-        p.setMedia(media);
-        media.release();
-        p.play();
-    }
-
-    private void close(MediaPlayer p) {
-        p.setEventListener(null);
-        p.stop();
-        p.detachViews();
-        p.release();
-    }
-
+    private String url(int i) {
+if (!isHomeNetwork()) {
+String ext = prefs.getString("extUrl" + i, "");
+if (!ext.isEmpty()) return ext;
+}
+return prefs.getString("url" + i, "");
+}
+@Override protected void onStart() { super.onStart(); startAll(); }
+@Override protected void onStop() { super.onStop(); stopAll(); }
+private int ptzIndex() {
+try { return Integer.parseInt(prefs.getString("ptzCam", "")) - 1; }
+catch (NumberFormatException e) { return -1; }
+}
+private int doorIndex() {
+try { return Integer.parseInt(prefs.getString("doorCam", "2")) - 1; }
+catch (NumberFormatException e) { return 1; }
+}
+private void halt() {
+if (moving && ptz != null) ptz.stop();
+moving = false;
+}
+private void toast(String t) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show(); }
+private void startAll() {
+stopAll();
+String host = prefs.getString("ptzHost", "");
+ptz = host.isEmpty() ? null : new Ptz(host, prefs.getString("ptzUser", ""),
+prefs.getString("ptzPass", ""), m -> runOnUiThread(() -> toast("PTZ: " + m)));
+String doorUrl = url(doorIndex());
+try {
+Uri du = Uri.parse(doorUrl);
+if (du.getHost() != null) {
+String dUser = "admin", dPass = "mouroes335";
+if (du.getUserInfo() != null && du.getUserInfo().contains(":")) {
+String[] p = du.getUserInfo().split(":", 2);
+dUser = p[0]; dPass = p[1];
+}
+intercom = new TwoWayAudio(du.getHost() + ":80", dUser, dPass, m -> runOnUiThread(() -> toast(m)));
+}
+} catch (Exception ignored) {}
+for (int i = 0; i < 4; i++) {
+String u = url(i);
+labels[i].setText("Camara " + (i + 1) + (u.isEmpty() ? " (sem endereco)" : ""));
+if (!u.isEmpty()) start(i, u);
+}
+}
+private void start(int i, String u) {
+MediaPlayer p = new MediaPlayer(vlc);
+players[i] = p;
+p.attachViews(views[i], null, false, true);
+p.setVolume(full == i ? 100 : 0);
+p.setEventListener(ev -> {
+if (players[i] != p) return;
+if (ev.type == MediaPlayer.Event.Playing) {
+labels[i].setText("Camara " + (i + 1));
+p.setVolume(full == i ? 100 : 0);
+}
+if (ev.type == MediaPlayer.Event.EncounteredError || ev.type == MediaPlayer.Event.EndReached) {
+labels[i].setText("Camara " + (i + 1) + ": sem ligacao, a tentar de novo");
+retry(i, p);
+}
+});
+Media media = new Media(vlc, Uri.parse(u));
+media.addOption(":rtsp-tcp");
+media.addOption(":network-caching=600");
+p.setMedia(media);
+media.release();
+p.play();
+}
+private void close(MediaPlayer p) {
+p.setEventListener(null);
+p.stop();
+p.detachViews();
+p.release();
+}
 private void retry(int i, MediaPlayer old) {
 handler.postDelayed(() -> {
 if (players[i] != old) return;
@@ -262,6 +307,7 @@ start(i, url(i));
 }
 private void stopAll() {
 halt();
+if (intercom != null) intercom.stopTalking();
 handler.removeCallbacksAndMessages(null);
 for (int i = 0; i < 4; i++) {
 if (players[i] != null) close(players[i]);
@@ -274,6 +320,7 @@ super.onDestroy();
 }
 private void showFull(int n) {
 halt();
+if (intercom != null) intercom.stopTalking();
 int previous = full;
 full = n;
 for (int i = 0; i < 4; i++) {
@@ -283,13 +330,14 @@ if (players[i] != null) players[i].setVolume(n == i ? 100 : 0);
 for (int r = 0; r < 2; r++) rows[r].setVisibility(n < 0 || n / 2 == r ? View.VISIBLE : View.GONE);
 boolean showPtz = (n >= 0 && n == ptzIndex() && ptz != null);
 ptzOverlay.setVisibility(showPtz ? View.VISIBLE : View.GONE);
+boolean showMic = (n >= 0 && n == doorIndex() && intercom != null);
+micBtn.setVisibility(showMic ? View.VISIBLE : View.GONE);
 if (n < 0) {
 cells[previous].requestFocus();
 cells[previous].setBackgroundColor(Color.YELLOW);
 } else if (showPtz) {
 cells[n].setBackgroundColor(Color.BLACK);
 defaultPtzBtn.requestFocus();
-toast("Use as setas para escolher o botao e mantenha OK para mover");
 } else {
 cells[n].requestFocus();
 cells[n].setBackgroundColor(Color.BLACK);
@@ -302,15 +350,28 @@ EditText[] fields = new EditText[4];
 for (int i = 0; i < 4; i++) {
 fields[i] = new EditText(this);
 fields[i].setSingleLine();
-fields[i].setHint("Camara " + (i + 1) + ": rtsp://user:pass@ip:554/...");
-fields[i].setText(url(i));
+fields[i].setHint("Casa - Camara " + (i + 1) + ": rtsp://...");
+fields[i].setText(prefs.getString("url" + i, ""));
 box.addView(fields[i]);
 }
-String[] keys = {"ptzCam", "ptzHost", "ptzUser", "ptzPass"};
-String[] hints = {"Numero da camara PTZ (1-4)", "PTZ: ip:porta ONVIF (ex. 192.168.1.103:80)",
-"PTZ: utilizador ONVIF", "PTZ: password ONVIF"};
-EditText[] extra = new EditText[4];
+EditText ssidField = new EditText(this);
+ssidField.setSingleLine();
+ssidField.setHint("Nome Wi-Fi de Casa (para troca auto)");
+ssidField.setText(prefs.getString("homeSsid", ""));
+box.addView(ssidField);
+EditText[] extFields = new EditText[4];
 for (int i = 0; i < 4; i++) {
+extFields[i] = new EditText(this);
+extFields[i].setSingleLine();
+extFields[i].setHint("Rua (4G) - Camara " + (i + 1) + ": rtsp://...");
+extFields[i].setText(prefs.getString("extUrl" + i, ""));
+box.addView(extFields[i]);
+}
+String[] keys = {"ptzCam", "ptzHost", "ptzUser", "ptzPass", "doorCam"};
+String[] hints = {"Numero da camara PTZ (1-4)", "PTZ: ip:porta (ex. 192.168.1.252:80)",
+"PTZ: utilizador", "PTZ: password", "Numero do Videoporteiro (ex. 2)"};
+EditText[] extra = new EditText[5];
+for (int i = 0; i < 5; i++) {
 extra[i] = new EditText(this);
 extra[i].setSingleLine();
 extra[i].setHint(hints[i]);
@@ -321,11 +382,13 @@ box.addView(extra[i]);
 }
 ScrollView scroll = new ScrollView(this);
 scroll.addView(box);
-new AlertDialog.Builder(this).setTitle("Enderecos RTSP").setView(scroll)
+new AlertDialog.Builder(this).setTitle("Configuracao Camaras").setView(scroll)
 .setPositiveButton("Guardar", (d, w) -> {
 SharedPreferences.Editor e = prefs.edit();
 for (int i = 0; i < 4; i++) e.putString("url" + i, fields[i].getText().toString().trim());
-for (int i = 0; i < 4; i++) e.putString(keys[i], extra[i].getText().toString().trim());
+e.putString("homeSsid", ssidField.getText().toString().trim());
+for (int i = 0; i < 4; i++) e.putString("extUrl" + i, extFields[i].getText().toString().trim());
+for (int i = 0; i < 5; i++) e.putString(keys[i], extra[i].getText().toString().trim());
 e.apply();
 startAll();
 })
