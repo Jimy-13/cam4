@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -16,8 +17,6 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import android.net.Uri;
-import java.net.URLDecoder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import org.videolan.libvlc.LibVLC;
@@ -140,31 +139,10 @@ public class MainActivity extends Activity {
                 retry(i, p);
             }
         });
-
-        String cleanUrl = u;
-        String user = null;
-        String pass = null;
-
-        try {
-            Uri parsed = Uri.parse(u);
-            String userInfo = parsed.getEncodedUserInfo();
-            if (userInfo != null && userInfo.contains(":")) {
-                String[] parts = userInfo.split(":", 2);
-                user = URLDecoder.decode(parts[0], "UTF-8");
-                pass = URLDecoder.decode(parts[1], "UTF-8");
-                cleanUrl = u.replaceFirst("://" + java.util.regex.Pattern.quote(userInfo) + "@", "://");
-            }
-        } catch (Exception ignored) {}
-
-        Media media = new Media(vlc, Uri.parse(cleanUrl));
+        Media media = new Media(vlc, Uri.parse(u));
         media.addOption(":rtsp-tcp");
         media.addOption(":no-audio");
         media.addOption(":network-caching=600");
-        if (user != null && pass != null) {
-            media.addOption(":rtsp-user=" + user);
-            media.addOption(":rtsp-pwd=" + pass);
-        }
-        media.setHWDecoderEnabled(false, false);
         p.setMedia(media);
         media.release();
         p.play();
@@ -242,17 +220,19 @@ public class MainActivity extends Activity {
             .setPositiveButton("Guardar", (d, w) -> {
                 SharedPreferences.Editor e = prefs.edit();
                 for (int i = 0; i < 4; i++) e.putString("url" + i, fields[i].getText().toString().trim());
-for (int i = 0; i < 4; i++) e.putString(keys[i], extra[i].getText().toString().trim());
-e.apply();
-startAll();
-})
-.setNegativeButton("Cancelar", null).show();
-}
-@Override public boolean onKeyDown(int code, KeyEvent ev) {
-if (code == KeyEvent.KEYCODE_MENU) { edit(); return true; }
-return super.onKeyDown(code, ev);
-}
-@Override public void onBackPressed() {
-if (full >= 0) showFull(-1); else super.onBackPressed();
-}
+                for (int i = 0; i < 4; i++) e.putString(keys[i], extra[i].getText().toString().trim());
+                e.apply();
+                startAll();
+            })
+            .setNegativeButton("Cancelar", null).show();
+    }
+
+    @Override public boolean onKeyDown(int code, KeyEvent ev) {
+        if (code == KeyEvent.KEYCODE_MENU) { edit(); return true; }
+        return super.onKeyDown(code, ev);
+    }
+
+    @Override public void onBackPressed() {
+        if (full >= 0) showFull(-1); else super.onBackPressed();
+    }
 }
