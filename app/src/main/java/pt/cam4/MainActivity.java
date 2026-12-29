@@ -242,3 +242,17 @@ public class MainActivity extends Activity {
             .setPositiveButton("Guardar", (d, w) -> {
                 SharedPreferences.Editor e = prefs.edit();
                 for (int i = 0; i < 4; i++) e.putString("url" + i, fields[i].getText().toString().trim());
+for (int i = 0; i < 4; i++) e.putString(keys[i], extra[i].getText().toString().trim());
+e.apply();
+startAll();
+})
+.setNegativeButton("Cancelar", null).show();
+}
+@Override public boolean onKeyDown(int code, KeyEvent ev) {
+if (code == KeyEvent.KEYCODE_MENU) { edit(); return true; }
+return super.onKeyDown(code, ev);
+}
+@Override public void onBackPressed() {
+if (full >= 0) showFull(-1); else super.onBackPressed();
+}
+}
