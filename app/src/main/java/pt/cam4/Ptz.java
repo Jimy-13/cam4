@@ -1,164 +1,144 @@
 package pt.cam4;
 
-import android.util.Base64;
 import java.io.*;
 import java.net.*;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
-import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 import java.util.regex.*;
 
-/** Controlo PTZ por ONVIF otimizado para Hikvision. */
+/** Controlo PTZ nativo Hikvision ISAPI (com autenticacao HTTP Digest). */
 class Ptz {
-    private static final String ONVIF_BASE = "http" + "://www.onvif.org/";
-    private static final String WSSE_BASE = "http" + "://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-";
-    private static final String SOAP_ENV = "http" + "://www.w3.org/2003/05/soap-envelope";
-
     private final ExecutorService queue = Executors.newSingleThreadExecutor();
     private final String host, user, pass;
     private final Consumer<String> onError;
-    private String ptzUrl, token;
-    private long offset;
-    private boolean synced;
 
     Ptz(String host, String user, String pass, Consumer<String> onError) {
         this.host = host; this.user = user; this.pass = pass; this.onError = onError;
     }
 
     void move(float x, float y, float z) {
-        String action = ONVIF_BASE + "ver20/ptz/wsdl/ContinuousMove";
-        String body = "<tptz:ContinuousMove xmlns:tptz=\"" + ONVIF_BASE + "ver20/ptz/wsdl\" xmlns:tt=\"" + ONVIF_BASE + "ver10/schema\">"
-            + "<tptz:ProfileToken>%s</tptz:ProfileToken>"
-            + "<tptz:Velocity><tt:PanTilt x=\"" + x + "\" y=\"" + y + "\"/>"
-            + "<tt:Zoom x=\"" + z + "\"/></tptz:Velocity></tptz:ContinuousMove>";
-        run(body, action);
+        int pan = Math.round(x * 60);
+        int tilt = Math.round(y * 60);
+        int zoom = Math.round(z * 60);
+        send(pan, tilt, zoom);
     }
 
     void stop() {
-        String action = ONVIF_BASE + "ver20/ptz/wsdl/Stop";
-        String body = "<tptz:Stop xmlns:tptz=\"" + ONVIF_BASE + "ver20/ptz/wsdl\">"
-            + "<tptz:ProfileToken>%s</tptz:ProfileToken>"
-            + "<tptz:PanTilt>true</tptz:PanTilt><tptz:Zoom>true</tptz:Zoom></tptz:Stop>";
-        run(body, action);
+        send(0, 0, 0);
     }
 
-    private void run(String body, String action) {
+    private void send(int pan, int tilt, int zoom) {
+        String xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            + "<PTZData><pan>" + pan + "</pan><tilt>" + tilt + "</tilt><zoom>" + zoom + "</zoom></PTZData>";
         queue.execute(() -> {
             try {
-                if (!synced) connect();
-                post(ptzUrl, String.format(body, token), action, true);
+                putIsapi("/ISAPI/PTZCtrl/channels/1/continuous", xml);
             } catch (Exception e) {
-                synced = false;
                 onError.accept(e.getMessage());
             }
         });
     }
 
-    private void connect() throws Exception {
-        String device = "http" + "://" + host + "/onvif/device_service";
-        try {
-            String t = post(device, "<tds:GetSystemDateAndTime xmlns:tds=\"" + ONVIF_BASE + "ver10/device/wsdl\"/>",
-                ONVIF_BASE + "ver10/device/wsdl/GetSystemDateAndTime", false);
-            String utc = find(t, "UTCDateTime>(.*?)UTCDateTime>");
-            if (utc != null) {
-                Calendar c = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
-                c.set(num(utc, "Year"), num(utc, "Month") - 1, num(utc, "Day"),
-                      num(utc, "Hour"), num(utc, "Minute"), num(utc, "Second"));
-                offset = c.getTimeInMillis() - System.currentTimeMillis();
-            }
-        } catch (Exception ignored) {}
+    private void putIsapi(String path, String xml) throws Exception {
+        String urlStr = "http" + "://" + host + path;
+        URL url = new URL(urlStr);
 
-        ptzUrl = "http" + "://" + host + "/onvif/PTZ";
-        token = "Profile_1";
-
-        try {
-            String caps = post(device, "<tds:GetCapabilities xmlns:tds=\"" + ONVIF_BASE + "ver10/device/wsdl\">"
-                + "<tds:Category>PTZ</tds:Category></tds:GetCapabilities>",
-                ONVIF_BASE + "ver10/device/wsdl/GetCapabilities", true);
-            String discoveredPtz = service(caps, "PTZ");
-            if (discoveredPtz != null) ptzUrl = discoveredPtz;
-
-            String mediaUrl = "http" + "://" + host + "/onvif/Media";
-            String profiles = post(mediaUrl, "<trt:GetProfiles xmlns:trt=\"" + ONVIF_BASE + "ver10/media/wsdl\"/>",
-                ONVIF_BASE + "ver10/media/wsdl/GetProfiles", true);
-            for (String p : profiles.split("<(?:\\w+:)?Profiles ")) {
-                if (p.contains("PTZConfiguration")) {
-                    String found = find(p, "token=\"([^\"]+)\"");
-                    if (found != null) { token = found; break; }
-                }
-            }
-        } catch (Exception ignored) {}
-
-        synced = true;
-    }
-
-    private String service(String xml, String name) {
-        String url = find(xml, "<(?:\\w+:)?" + name + ">.*?XAddr>\\s*([^<\\s]+)");
-        return url == null ? null : url.replaceFirst("//[^/]+", "//" + Matcher.quoteReplacement(host));
-    }
-
-    private static String find(String s, String regex) {
-        Matcher m = Pattern.compile(regex, Pattern.DOTALL).matcher(s);
-        return m.find() ? m.group(1) : null;
-    }
-
-    private static int num(String xml, String tag) {
-        return Integer.parseInt(find(xml, tag + ">(\\d+)<"));
-    }
-
-    private String security() throws Exception {
-        byte[] nonce = new byte[16];
-        new SecureRandom().nextBytes(nonce);
-        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-        f.setTimeZone(TimeZone.getTimeZone("UTC"));
-        String created = f.format(new Date(System.currentTimeMillis() + offset));
-        MessageDigest sha = MessageDigest.getInstance("SHA-1");
-        sha.update(nonce);
-        sha.update(created.getBytes("UTF-8"));
-        sha.update(pass.getBytes("UTF-8"));
-        String name = user.replace("&", "&amp;").replace("<", "&lt;");
-        return "<s:Header><wsse:Security xmlns:wsse=\"" + WSSE_BASE + "wssecurity-secext-1.0.xsd\" xmlns:wsu=\"" + WSSE_BASE + "wssecurity-utility-1.0.xsd\">"
-            + "<wsse:UsernameToken><wsse:Username>" + name + "</wsse:Username>"
-            + "<wsse:Password Type=\"" + WSSE_BASE + "username-token-profile-1.0#PasswordDigest\">"
-            + Base64.encodeToString(sha.digest(), Base64.NO_WRAP) + "</wsse:Password>"
-            + "<wsse:Nonce EncodingType=\"" + WSSE_BASE + "soap-message-security-1.0#Base64Binary\">"
-            + Base64.encodeToString(nonce, Base64.NO_WRAP) + "</wsse:Nonce>"
-            + "<wsu:Created>" + created + "</wsu:Created>"
-            + "</wsse:UsernameToken></Security></s:Header>";
-    }
-
-    private String post(String url, String body, String action, boolean auth) throws Exception {
-        String xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-            + "<s:Envelope xmlns:s=\"" + SOAP_ENV + "\">"
-            + (auth ? security() : "") + "<s:Body>" + body + "</s:Body></s:Envelope>";
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        try {
-            c.setConnectTimeout(4000);
-            c.setReadTimeout(4000);
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/soap+xml; charset=utf-8; action=\"" + action + "\"");
-            try (OutputStream o = c.getOutputStream()) { o.write(xml.getBytes("UTF-8")); }
-            int code = c.getResponseCode();
-            if (code != 200) {
-                String err = "";
-                try (InputStream es = c.getErrorStream()) {
-                    if (es != null) {
-                        Scanner s = new Scanner(es, "UTF-8").useDelimiter("\\A");
-                        err = s.hasNext() ? s.next() : "";
-                    }
-                }
-                String reason = find(err, "<(?:\\w+:)?Text[^>]*>([^<]+)");
-                throw new IOException("ONVIF HTTP " + code + (reason != null ? ": " + reason : ""));
-            }
-            try (InputStream in = c.getInputStream()) {
-                Scanner s = new Scanner(in, "UTF-8").useDelimiter("\\A");
-                return s.hasNext() ? s.next() : "";
-            }
-        } finally {
-            c.disconnect();
+        // 1. Primeiro pedido para obter o desafio WWW-Authenticate Digest da Hikvision
+        HttpURLConnection c1 = (HttpURLConnection) url.openConnection();
+        c1.setConnectTimeout(3000);
+        c1.setReadTimeout(3000);
+        c1.setRequestMethod("PUT");
+        c1.setDoOutput(true);
+        c1.setRequestProperty("Content-Type", "application/xml");
+        try (OutputStream o = c1.getOutputStream()) {
+            o.write(xml.getBytes(StandardCharsets.UTF_8));
         }
+
+        int code1 = c1.getResponseCode();
+        if (code1 == 200) {
+            c1.disconnect();
+            return;
+        }
+        String wwwAuth = c1.getHeaderField("WWW-Authenticate");
+        c1.disconnect();
+
+        if (code1 != 401 || wwwAuth == null || !wwwAuth.toLowerCase(Locale.US).startsWith("digest")) {
+            throw new IOException("ISAPI HTTP " + code1);
+        }
+
+        // 2. Calcular resposta Digest e enviar comando PTZ autenticado
+        String authHeader = buildDigestHeader("PUT", path, wwwAuth);
+        HttpURLConnection c2 = (HttpURLConnection) url.openConnection();
+        c2.setConnectTimeout(3000);
+        c2.setReadTimeout(3000);
+        c2.setRequestMethod("PUT");
+        c2.setDoOutput(true);
+        c2.setRequestProperty("Content-Type", "application/xml");
+        c2.setRequestProperty("Authorization", authHeader);
+        try (OutputStream o = c2.getOutputStream()) {
+            o.write(xml.getBytes(StandardCharsets.UTF_8));
+        }
+
+        int code2 = c2.getResponseCode();
+        c2.disconnect();
+        if (code2 != 200) {
+            throw new IOException("ISAPI Auth HTTP " + code2);
+        }
+    }
+
+    private String buildDigestHeader(String method, String uri, String header) throws Exception {
+        String realm = extractParam(header, "realm");
+        String nonce = extractParam(header, "nonce");
+        String qop = extractParam(header, "qop");
+        String opaque = extractParam(header, "opaque");
+
+        String nc = "00000001";
+        byte[] cnonceBytes = new byte[8];
+        new SecureRandom().nextBytes(cnonceBytes);
+        StringBuilder sb = new StringBuilder();
+        for (byte b : cnonceBytes) sb.append(String.format("%02x", b));
+        String cnonce = sb.toString();
+
+        String ha1 = md5(user + ":" + realm + ":" + pass);
+        String ha2 = md5(method + ":" + uri);
+        String response;
+        if (qop != null && qop.contains("auth")) {
+            response = md5(ha1 + ":" + nonce + ":" + nc + ":" + cnonce + ":auth:" + ha2);
+        } else {
+            response = md5(ha1 + ":" + nonce + ":" + ha2);
+        }
+
+        StringBuilder auth = new StringBuilder("Digest ");
+        auth.append("username=\"").append(user).append("\", ");
+        auth.append("realm=\"").append(realm).append("\", ");
+        auth.append("nonce=\"").append(nonce).append("\", ");
+        auth.append("uri=\"").append(uri).append("\", ");
+        if (qop != null && qop.contains("auth")) {
+            auth.append("qop=auth, nc=").append(nc).append(", cnonce=\"").append(cnonce).append("\", ");
+        }
+        auth.append("response=\"").append(response).append("\"");
+        if (opaque != null) {
+            auth.append(", opaque=\"").append(opaque).append("\"");
+        }
+        return auth.toString();
+    }
+
+    private static String extractParam(String header, String key) {
+        Matcher m = Pattern.compile(key + "=\"([^\"]+)\"").matcher(header);
+        if (m.find()) return m.group(1);
+        Matcher m2 = Pattern.compile(key + "=([^,\\s]+)").matcher(header);
+        return m2.find() ? m2.group(1) : null;
+    }
+
+    private static String md5(String s) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("MD5");
+        byte[] digest = md.digest(s.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : digest) sb.append(String.format("%02x", b));
+        return sb.toString();
     }
 }
