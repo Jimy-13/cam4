@@ -16,19 +16,22 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import androidx.media3.common.MediaItem;
-import androidx.media3.common.PlaybackException;
-import androidx.media3.common.Player;
-import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.rtsp.RtspMediaSource;
-import androidx.media3.ui.PlayerView;
+import android.net.Uri;
+import java.net.URLDecoder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import org.videolan.libvlc.LibVLC;
+import org.videolan.libvlc.Media;
+import org.videolan.libvlc.MediaPlayer;
+import org.videolan.libvlc.util.VLCVideoLayout;
 
 public class MainActivity extends Activity {
     private final FrameLayout[] cells = new FrameLayout[4];
-    private final PlayerView[] views = new PlayerView[4];
+    private final VLCVideoLayout[] views = new VLCVideoLayout[4];
     private final TextView[] labels = new TextView[4];
     private final LinearLayout[] rows = new LinearLayout[2];
-    private final ExoPlayer[] players = new ExoPlayer[4];
+    private final MediaPlayer[] players = new MediaPlayer[4];
+    private LibVLC vlc;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
     private int full = -1;
@@ -40,6 +43,7 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = getSharedPreferences("cams", MODE_PRIVATE);
+        vlc = new LibVLC(this, new ArrayList<>(Arrays.asList("--rtsp-tcp", "--no-audio", "--network-caching=600")));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.BLACK);
@@ -55,8 +59,7 @@ public class MainActivity extends Activity {
             cells[i].setOnFocusChangeListener((v, f) -> v.setBackgroundColor(f && full < 0 ? Color.YELLOW : Color.BLACK));
             cells[i].setOnClickListener(v -> showFull(full < 0 ? n : -1));
             cells[i].setOnLongClickListener(v -> { edit(); return true; });
-            views[i] = new PlayerView(this);
-            views[i].setUseController(false);
+            views[i] = new VLCVideoLayout(this);
             views[i].setFocusable(false);
             views[i].setDescendantFocusability(FrameLayout.FOCUS_BLOCK_DESCENDANTS);
             cells[i].addView(views[i]);
@@ -126,30 +129,58 @@ public class MainActivity extends Activity {
     }
 
     private void start(int i, String u) {
-        ExoPlayer p = new ExoPlayer.Builder(this).build();
+        MediaPlayer p = new MediaPlayer(vlc);
         players[i] = p;
-        views[i].setPlayer(p);
-        p.setVolume(0f);
-        p.addListener(new Player.Listener() {
-            @Override public void onPlayerError(PlaybackException e) {
-                labels[i].setText("Camara " + (i + 1) + ": " + e.getErrorCodeName());
+        p.attachViews(views[i], null, false, true);
+        p.setEventListener(ev -> {
+            if (players[i] != p) return;
+            if (ev.type == MediaPlayer.Event.Playing) labels[i].setText("Camara " + (i + 1));
+            if (ev.type == MediaPlayer.Event.EncounteredError || ev.type == MediaPlayer.Event.EndReached) {
+                labels[i].setText("Camara " + (i + 1) + ": sem ligacao, a tentar de novo");
                 retry(i, p);
             }
-            @Override public void onPlaybackStateChanged(int s) {
-                if (s == Player.STATE_READY) labels[i].setText("Camara " + (i + 1));
-                if (s == Player.STATE_ENDED) retry(i, p);
-            }
         });
-        p.setMediaSource(new RtspMediaSource.Factory().setForceUseRtpTcp(true)
-                .createMediaSource(MediaItem.fromUri(u)));
-        p.setPlayWhenReady(true);
-        p.prepare();
+
+        String cleanUrl = u;
+        String user = null;
+        String pass = null;
+
+        try {
+            Uri parsed = Uri.parse(u);
+            String userInfo = parsed.getEncodedUserInfo();
+            if (userInfo != null && userInfo.contains(":")) {
+                String[] parts = userInfo.split(":", 2);
+                user = URLDecoder.decode(parts[0], "UTF-8");
+                pass = URLDecoder.decode(parts[1], "UTF-8");
+                cleanUrl = u.replaceFirst("://" + java.util.regex.Pattern.quote(userInfo) + "@", "://");
+            }
+        } catch (Exception ignored) {}
+
+        Media media = new Media(vlc, Uri.parse(cleanUrl));
+        media.addOption(":rtsp-tcp");
+        media.addOption(":no-audio");
+        media.addOption(":network-caching=600");
+        if (user != null && pass != null) {
+            media.addOption(":rtsp-user=" + user);
+            media.addOption(":rtsp-pwd=" + pass);
+        }
+        media.setHWDecoderEnabled(false, false);
+        p.setMedia(media);
+        media.release();
+        p.play();
     }
 
-    private void retry(int i, ExoPlayer old) {
+    private void close(MediaPlayer p) {
+        p.setEventListener(null);
+        p.stop();
+        p.detachViews();
+        p.release();
+    }
+
+    private void retry(int i, MediaPlayer old) {
         handler.postDelayed(() -> {
             if (players[i] != old) return;
-            old.release();
+            close(old);
             start(i, url(i));
         }, 5000);
     }
@@ -158,9 +189,14 @@ public class MainActivity extends Activity {
         halt();
         handler.removeCallbacksAndMessages(null);
         for (int i = 0; i < 4; i++) {
-            if (players[i] != null) players[i].release();
+            if (players[i] != null) close(players[i]);
             players[i] = null;
         }
+    }
+
+    @Override protected void onDestroy() {
+        vlc.release();
+        super.onDestroy();
     }
 
     private void showFull(int n) {
@@ -206,19 +242,3 @@ public class MainActivity extends Activity {
             .setPositiveButton("Guardar", (d, w) -> {
                 SharedPreferences.Editor e = prefs.edit();
                 for (int i = 0; i < 4; i++) e.putString("url" + i, fields[i].getText().toString().trim());
-                for (int i = 0; i < 4; i++) e.putString(keys[i], extra[i].getText().toString().trim());
-                e.apply();
-                startAll();
-            })
-            .setNegativeButton("Cancelar", null).show();
-    }
-
-    @Override public boolean onKeyDown(int code, KeyEvent ev) {
-        if (code == KeyEvent.KEYCODE_MENU) { edit(); return true; }
-        return super.onKeyDown(code, ev);
-    }
-
-    @Override public void onBackPressed() {
-        if (full >= 0) showFull(-1); else super.onBackPressed();
-    }
-}
